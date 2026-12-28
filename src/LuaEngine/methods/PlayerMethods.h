@@ -2234,11 +2234,18 @@ namespace LuaPlayer
     /**
      * Rewards the given quest entry for the [Player] if he has completed it.
      *
+     * When the quest offers a choice of reward items, `choice` picks one: the
+     * 0-based slot in the quest's choice list (what the quest frame calls the
+     * reward slot). It defaults to the first. Nothing happens if the quest is
+     * not complete, the slot does not exist, or the reward cannot be stored.
+     *
      * @param uint32 entry : quest entry
+     * @param uint32 choice = 0 : reward choice slot (0-based)
      */
     int RewardQuest(lua_State* L, Player* player)
     {
         uint32 entry = ALE::CHECKVAL<uint32>(L, 2);
+        uint32 choice = ALE::CHECKVAL<uint32>(L, 3, 0);
 
         Quest const* quest = eObjectMgr->GetQuestTemplate(entry);
 
@@ -2246,8 +2253,284 @@ namespace LuaPlayer
         if (!quest || player->GetQuestStatus(entry) != QUEST_STATUS_COMPLETE)
             return 0;
 
-        player->RewardQuest(quest, 0, player);
+        if (quest->GetRewChoiceItemsCount() == 0)
+            choice = 0;
+        else if (choice >= QUEST_REWARD_CHOICES_COUNT || !quest->RewardChoiceItemId[choice])
+            return 0;
+
+        // Bags full etc.: refuse like the quest frame would, quest stays complete
+        if (!player->CanRewardQuest(quest, choice, true))
+            return 0;
+
+        player->RewardQuest(quest, choice, player);
         return 0;
+    }
+
+    /**
+     * Hands an [Item] from this [Player]'s bags to another [Player] — the same
+     * move a completed trade makes. The item instance itself changes owner
+     * (suffix, enchants, durability intact); nothing is destroyed or created.
+     *
+     * Trades cannot be automated client-side on 3.3.5 (InitiateTrade and
+     * AcceptTrade are protected), so companion hand-overs go through here.
+     *
+     * Refuses, returning `false`, when the item is not in this player's bags,
+     * is equipped, soulbound, in a trade, a non-empty bag, or the target has
+     * no room.
+     *
+     * @param [Item] item
+     * @param [Player] target
+     * @return bool moved
+     */
+    int TransferItem(lua_State* L, Player* player)
+    {
+        Item* item = ALE::CHECKOBJ<Item>(L, 2);
+        Player* target = ALE::CHECKOBJ<Player>(L, 3);
+
+        if (!item || !target || target == player
+            || item->GetOwnerGUID() != player->GetGUID()
+            || player->GetItemByGuid(item->GetGUID()) != item
+            || item->IsEquipped() || item->IsSoulBound() || item->IsInTrade()
+            || item->IsNotEmptyBag())
+        {
+            ALE::Push(L, false);
+            return 1;
+        }
+
+        ItemPosCountVec dest;
+        if (target->CanStoreItem(NULL_BAG, NULL_SLOT, dest, item, false) != EQUIP_ERR_OK)
+        {
+            ALE::Push(L, false);
+            return 1;
+        }
+
+        // As TradeHandler: 1. mark and remove, 2. adjust BoP trade timer, 3. store
+        item->SetGuidValue(ITEM_FIELD_GIFTCREATOR, player->GetGUID());
+        player->MoveItemFromInventory(item->GetBagSlot(), item->GetSlot(), true);
+        if (item->IsBOPTradable())
+            item->SetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME, target->GetTotalPlayedTime()
+                - (player->GetTotalPlayedTime() - item->GetUInt32Value(ITEM_FIELD_CREATE_PLAYED_TIME)));
+        target->MoveItemToInventory(dest, item, true, true);
+
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
+        player->SaveInventoryAndGoldToDB(trans);
+        target->SaveInventoryAndGoldToDB(trans);
+        CharacterDatabase.CommitTransaction(trans);
+
+        ALE::Push(L, true);
+        return 1;
+    }
+
+    /**
+     * Returns the [Player]'s quest log from live in-memory state — what the
+     * quest tracker shows right now (character_queststatus only flushes on
+     * the world save tick).
+     *
+     * One entry per occupied log slot:
+     * `{ id, title, status, slot, objectives = { ... } }`, where each
+     * objective is `{ kind = "kill", creature, count, required }`,
+     * `{ kind = "gameobject", gameobject, count, required }` or
+     * `{ kind = "item", item, count, required }` (item count capped at
+     * required, bank included).
+     *
+     * @return table questLog
+     */
+    int GetQuestLog(lua_State* L, Player* player)
+    {
+        lua_newtable(L);
+        int tbl = lua_gettop(L);
+        uint32 n = 0;
+
+        for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+        {
+            uint32 questId = player->GetQuestSlotQuestId(slot);
+            if (!questId)
+                continue;
+            Quest const* quest = eObjectMgr->GetQuestTemplate(questId);
+            if (!quest)
+                continue;
+
+            lua_newtable(L);
+            ALE::Push(L, questId);
+            lua_setfield(L, -2, "id");
+            ALE::Push(L, quest->GetTitle());
+            lua_setfield(L, -2, "title");
+            ALE::Push(L, uint32(player->GetQuestStatus(questId)));
+            lua_setfield(L, -2, "status");
+            ALE::Push(L, uint32(slot));
+            lua_setfield(L, -2, "slot");
+
+            lua_newtable(L);
+            uint32 o = 0;
+            for (uint8 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+            {
+                int32 npcOrGo = quest->RequiredNpcOrGo[i];
+                if (!npcOrGo)
+                    continue;
+                lua_newtable(L);
+                if (npcOrGo > 0)
+                {
+                    ALE::Push(L, "kill");
+                    lua_setfield(L, -2, "kind");
+                    ALE::Push(L, uint32(npcOrGo));
+                    lua_setfield(L, -2, "creature");
+                }
+                else
+                {
+                    ALE::Push(L, "gameobject");
+                    lua_setfield(L, -2, "kind");
+                    ALE::Push(L, uint32(-npcOrGo));
+                    lua_setfield(L, -2, "gameobject");
+                }
+                ALE::Push(L, uint32(player->GetQuestSlotCounter(slot, i)));
+                lua_setfield(L, -2, "count");
+                ALE::Push(L, quest->RequiredNpcOrGoCount[i]);
+                lua_setfield(L, -2, "required");
+                lua_rawseti(L, -2, ++o);
+            }
+            for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+            {
+                uint32 itemId = quest->RequiredItemId[i];
+                if (!itemId)
+                    continue;
+                uint32 required = quest->RequiredItemCount[i];
+                lua_newtable(L);
+                ALE::Push(L, "item");
+                lua_setfield(L, -2, "kind");
+                ALE::Push(L, itemId);
+                lua_setfield(L, -2, "item");
+                ALE::Push(L, std::min(player->GetItemCount(itemId, true), required));
+                lua_setfield(L, -2, "count");
+                ALE::Push(L, required);
+                lua_setfield(L, -2, "required");
+                lua_rawseti(L, -2, ++o);
+            }
+            lua_setfield(L, -2, "objectives");
+
+            lua_rawseti(L, tbl, ++n);
+        }
+
+        lua_settop(L, tbl);
+        return 1;
+    }
+
+    /**
+     * Returns the quest's minimap POI blobs (quest_poi + quest_poi_points),
+     * or nil when the quest has none (some legacy and custom content).
+     *
+     * Each entry: `{ id, objective_index, map, area, floor, points = { {x, y}, ... } }`.
+     *
+     * @param uint32 questId
+     * @return table pois
+     */
+    int GetQuestPOIs(lua_State* L, Player* /*player*/)
+    {
+        uint32 questId = ALE::CHECKVAL<uint32>(L, 2);
+
+        QuestPOIVector const* pois = eObjectMgr->GetQuestPOIVector(questId);
+        if (!pois || pois->empty())
+            return 0;
+
+        lua_createtable(L, pois->size(), 0);
+        int tbl = lua_gettop(L);
+        uint32 n = 0;
+        for (QuestPOI const& poi : *pois)
+        {
+            lua_newtable(L);
+            ALE::Push(L, poi.Id);
+            lua_setfield(L, -2, "id");
+            ALE::Push(L, poi.ObjectiveIndex);
+            lua_setfield(L, -2, "objective_index");
+            ALE::Push(L, poi.MapId);
+            lua_setfield(L, -2, "map");
+            ALE::Push(L, poi.AreaId);
+            lua_setfield(L, -2, "area");
+            ALE::Push(L, poi.FloorId);
+            lua_setfield(L, -2, "floor");
+
+            lua_createtable(L, poi.points.size(), 0);
+            uint32 p = 0;
+            for (QuestPOIPoint const& pt : poi.points)
+            {
+                lua_newtable(L);
+                ALE::Push(L, pt.x);
+                lua_setfield(L, -2, "x");
+                ALE::Push(L, pt.y);
+                lua_setfield(L, -2, "y");
+                lua_rawseti(L, -2, ++p);
+            }
+            lua_setfield(L, -2, "points");
+
+            lua_rawseti(L, tbl, ++n);
+        }
+
+        lua_settop(L, tbl);
+        return 1;
+    }
+
+    /**
+     * Returns the quest-giver status this [Player] would see over the
+     * [Creature] or [GameObject]'s head (the `!` / `?` marker), as the
+     * QuestGiverStatus number the client receives.
+     *
+     * @param [WorldObject] questGiver
+     * @return uint32 dialogStatus
+     */
+    int GetQuestDialogStatus(lua_State* L, Player* player)
+    {
+        WorldObject* giver = ALE::CHECKOBJ<WorldObject>(L, 2);
+        if (!giver)
+            return 0;
+
+        ALE::Push(L, uint32(player->GetQuestDialogStatus(giver)));
+        return 1;
+    }
+
+    /**
+     * Returns the quests this [Player] can accept right now from the
+     * [Creature] or [GameObject] — the server-certified offer set
+     * (prerequisites, level, class, race, not already taken or done).
+     *
+     * Each entry: `{ id, title, level }`.
+     *
+     * @param [WorldObject] questGiver
+     * @return table quests
+     */
+    int GetAvailableQuestsAt(lua_State* L, Player* player)
+    {
+        WorldObject* giver = ALE::CHECKOBJ<WorldObject>(L, 2);
+        if (!giver)
+            return 0;
+
+        QuestRelationBounds bounds;
+        if (Creature* creature = giver->ToCreature())
+            bounds = eObjectMgr->GetCreatureQuestRelationBounds(creature->GetEntry());
+        else if (GameObject* go = giver->ToGameObject())
+            bounds = eObjectMgr->GetGOQuestRelationBounds(go->GetEntry());
+        else
+            return 0;
+
+        lua_newtable(L);
+        int tbl = lua_gettop(L);
+        uint32 n = 0;
+        for (QuestRelations::const_iterator itr = bounds.first; itr != bounds.second; ++itr)
+        {
+            Quest const* quest = eObjectMgr->GetQuestTemplate(itr->second);
+            if (!quest || !player->CanSeeStartQuest(quest) || !player->CanTakeQuest(quest, false))
+                continue;
+
+            lua_newtable(L);
+            ALE::Push(L, quest->GetQuestId());
+            lua_setfield(L, -2, "id");
+            ALE::Push(L, quest->GetTitle());
+            lua_setfield(L, -2, "title");
+            ALE::Push(L, quest->GetQuestLevel());
+            lua_setfield(L, -2, "level");
+            lua_rawseti(L, tbl, ++n);
+        }
+
+        lua_settop(L, tbl);
+        return 1;
     }
 
     /**
