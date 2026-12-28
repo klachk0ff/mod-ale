@@ -2274,35 +2274,47 @@ namespace LuaPlayer
      * Trades cannot be automated client-side on 3.3.5 (InitiateTrade and
      * AcceptTrade are protected), so companion hand-overs go through here.
      *
-     * Refuses, returning `false`, when the item is not in this player's bags,
-     * is equipped, soulbound, in a trade, a non-empty bag, or the target has
-     * no room.
+     * Refuses, returning `false` and a reason, when the item is not in this
+     * player's bags ("not_yours"), is equipped ("equipped"), soulbound
+     * ("soulbound"), in a trade ("in_trade"), a bag with items in it
+     * ("bag_not_empty"), or the target cannot store it ("no_room:<code>",
+     * the InventoryResult the client would show).
      *
      * @param [Item] item
      * @param [Player] target
      * @return bool moved
+     * @return string reason : only when not moved
      */
     int TransferItem(lua_State* L, Player* player)
     {
         Item* item = ALE::CHECKOBJ<Item>(L, 2);
         Player* target = ALE::CHECKOBJ<Player>(L, 3);
 
-        if (!item || !target || target == player
-            || item->GetOwnerGUID() != player->GetGUID()
-            || player->GetItemByGuid(item->GetGUID()) != item
-            || item->IsEquipped() || item->IsSoulBound() || item->IsInTrade()
-            || item->IsNotEmptyBag())
+        auto refuse = [L](std::string const& reason) -> int
         {
             ALE::Push(L, false);
-            return 1;
-        }
+            ALE::Push(L, reason);
+            return 2;
+        };
+
+        if (!item || !target || target == player)
+            return refuse("bad_args");
+        if (item->GetOwnerGUID() != player->GetGUID()
+            || player->GetItemByGuid(item->GetGUID()) != item)
+            return refuse("not_yours");
+        if (item->IsEquipped())
+            return refuse("equipped");
+        if (item->IsSoulBound())
+            return refuse("soulbound");
+        if (item->IsInTrade())
+            return refuse("in_trade");
+        if (item->IsNotEmptyBag())
+            return refuse("bag_not_empty");
 
         ItemPosCountVec dest;
-        if (target->CanStoreItem(NULL_BAG, NULL_SLOT, dest, item, false) != EQUIP_ERR_OK)
-        {
-            ALE::Push(L, false);
-            return 1;
-        }
+        InventoryResult res = target->CanStoreItem(NULL_BAG, NULL_SLOT, dest, item, false);
+        if (res != EQUIP_ERR_OK)
+            return refuse("no_room:" + std::to_string(uint32(res)));
 
         // As TradeHandler: 1. mark and remove, 2. adjust BoP trade timer, 3. store
         item->SetGuidValue(ITEM_FIELD_GIFTCREATOR, player->GetGUID());
